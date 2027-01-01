@@ -5,7 +5,7 @@ from html import escape
 from pathlib import Path
 from typing import Protocol, cast
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, QMimeData, QUrl, QPoint, QTimer, QRect, QSize
+from PySide6.QtCore import QFileSystemWatcher, QObject, QThread, Qt, Signal, QMimeData, QUrl, QPoint, QTimer, QRect, QSize
 from PySide6.QtGui import QAction, QDrag, QDragEnterEvent, QDropEvent, QMouseEvent, QPainter, QPen, QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
@@ -52,6 +52,7 @@ class _PaintOption(Protocol):
 class HistoryItemDelegate(QStyledItemDelegate):
     """Compact, two-line presentation for a recent-import history entry."""
 
+    SOURCE_MISSING_ROLE = Qt.ItemDataRole.UserRole + 1
     _ROW_HEIGHT = 72
     _ROW_HEIGHT_WITH_SOURCE_WARNING = 88
 
@@ -104,13 +105,10 @@ class HistoryItemDelegate(QStyledItemDelegate):
         )
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802 - Qt API
-        entry = index.data(Qt.ItemDataRole.UserRole)
-        if isinstance(entry, HistoryEntry):
-            source_missing = not (
-                entry.source_zip_path and Path(entry.source_zip_path).is_file()
-            )
-            return QSize(0, self._ROW_HEIGHT_WITH_SOURCE_WARNING if source_missing else self._ROW_HEIGHT)
-        return QSize(0, self._ROW_HEIGHT)
+        height = self._ROW_HEIGHT
+        if index.data(self.SOURCE_MISSING_ROLE):
+            height = self._ROW_HEIGHT_WITH_SOURCE_WARNING
+        return QSize(0, height)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802 - Qt API
         entry = index.data(Qt.ItemDataRole.UserRole)
@@ -231,10 +229,7 @@ class HistoryItemDelegate(QStyledItemDelegate):
             counts_text,
         )
 
-        source_missing = not (
-            entry.source_zip_path and Path(entry.source_zip_path).is_file()
-        )
-        if source_missing:
+        if index.data(self.SOURCE_MISSING_ROLE):
             warning_font = QFont(meta_font)
             warning_font.setItalic(True)
             warning_metrics = QFontMetrics(warning_font)
@@ -1026,6 +1021,9 @@ class MainWindow(QMainWindow):
             self._history_context_menu)
         self.history_delegate = HistoryItemDelegate(self.history)
         self.history.setItemDelegate(self.history_delegate)
+        # Watch folders so moving a ZIP back also clears its warning.
+        self._history_sources = QFileSystemWatcher(self.history)
+        self._history_sources.directoryChanged.connect(self._refresh_history_sources)
         history_layout.addWidget(self.history, 1)
 
         self.history_empty = QLabel("No recent imports for this project.")
@@ -1129,6 +1127,15 @@ class MainWindow(QMainWindow):
         self.history.clear()
         entries = self._history_for_current_project()
         self.history_empty.setVisible(not entries)
+        folders = {
+            str(Path(entry.source_zip_path).parent)
+            for entry in entries if entry.source_zip_path
+        }
+        watched = set(self._history_sources.directories())
+        if removed := watched - folders:
+            self._history_sources.removePaths(list(removed))
+        if added := folders - watched:
+            self._history_sources.addPaths(list(added))
         selected_row = -1
         for row_index, entry in enumerate(entries):
             item = self._make_history_item(entry)
@@ -1143,12 +1150,31 @@ class MainWindow(QMainWindow):
 
     def _make_history_item(self, entry: HistoryEntry) -> QListWidgetItem:
         item = QListWidgetItem(entry.source_zip_name)
+        item.setData(Qt.ItemDataRole.UserRole, entry)
+        self._update_history_source(item, entry)
+        return item
+
+    def _refresh_history_sources(self):
+        changed = False
+        for row in range(self.history.count()):
+            item = self.history.item(row)
+            entry = item.data(Qt.ItemDataRole.UserRole)
+            if self._update_history_source(item, entry):
+                changed = True
+        if changed:
+            # Repainting alone leaves subsequent rows at their old positions.
+            self.history.doItemsLayout()
+
+    @staticmethod
+    def _update_history_source(item: QListWidgetItem, entry: HistoryEntry) -> bool:
+        missing = not (entry.source_zip_path and Path(entry.source_zip_path).is_file())
+        if item.data(HistoryItemDelegate.SOURCE_MISSING_ROLE) == missing:
+            return False
+        item.setData(HistoryItemDelegate.SOURCE_MISSING_ROLE, missing)
         counts = HistoryItemDelegate._counts(entry)
         status_description = HistoryItemDelegate._status_description(entry)
         timestamp = HistoryItemDelegate._exact_timestamp(entry)
         source_path = entry.source_zip_path or "(source path unavailable)"
-        source_missing = bool(entry.source_zip_path) and not Path(
-            entry.source_zip_path).is_file()
 
         tooltip = (
             f"<b>{escape(entry.source_zip_name)}</b><br>"
@@ -1156,11 +1182,10 @@ class MainWindow(QMainWindow):
             f"{escape(timestamp)} · {escape(status_description)}<br>"
             f"{escape(source_path)}"
         )
-        if source_missing:
+        if missing:
             tooltip += "<br>Source ZIP is no longer available; history is retained."
         item.setToolTip(tooltip)
-        item.setData(Qt.ItemDataRole.UserRole, entry)
-        return item
+        return True
 
     def _history_context_menu(self, position):
         item = self.history.itemAt(position)
