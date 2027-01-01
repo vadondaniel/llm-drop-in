@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import difflib
-import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QFontDatabase, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QFontDatabase, QSyntaxHighlighter, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.importer import ImportItem
+from core.preview import PreviewReader
 from ui.theme import ThemeTokens, apply_theme, set_style_class, tokens_from_palette
 
 
@@ -68,9 +68,38 @@ class DiffView(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.highlighter = DiffHighlighter(self.document())
+        self.setUndoRedoEnabled(False)
+        self._append_timer = QTimer(self)
+        self._append_timer.timeout.connect(self._append_chunk)
+        self._remaining = None
 
     def show_diff(self, text: str):
-        self.setPlainText(text)
+        self._append_timer.stop()
+        self._remaining = None
+        if len(text) < 32_768 and text.count("\n") < 512:
+            self.setPlainText(text)
+            return
+        # Keep the event loop responsive while Qt lays out and highlights
+        # large diffs. A new selection discards any unrendered chunks.
+        self.clear()
+        self._remaining = text
+        self._offset = 0
+        self._append_timer.start(1)
+
+    def _append_chunk(self):
+        text = self._remaining
+        start = self._offset
+        end = min(start + 32_768, len(text))
+        chunk = text[start:end]
+        if chunk.count("\n") > 512:
+            end = start + len(chunk) - len(chunk.split("\n", 512)[-1])
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text[start:end])
+        self._offset = end
+        if end == len(text):
+            self._append_timer.stop()
+            self._remaining = None
 
 
 class ImportPreviewDialog(QDialog):
@@ -99,11 +128,14 @@ class ImportPreviewDialog(QDialog):
         self._show_gitignored = False
         self.zip_path = zip_path
         self.selected: list[ImportItem] = []
-        self._zip = zipfile.ZipFile(zip_path)
+        self._reader = PreviewReader(zip_path)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diff")
+        self._pending_diff = None
+        self._diff_timer = QTimer(self)
+        self._diff_timer.setInterval(16)
+        self._diff_timer.timeout.connect(self._display_ready_diff)
+        self.finished.connect(self._close_preview)
 
-        self._items_by_action = defaultdict(list)
-        for item in plan:
-            self._items_by_action[item.action].append(item)
         self._stat_values: dict[str, QLabel] = {}
 
         layout = QVBoxLayout(self)
@@ -325,9 +357,6 @@ class ImportPreviewDialog(QDialog):
         self._rebuild_plan_view()
 
     def _rebuild_plan_view(self):
-        self._items_by_action = defaultdict(list)
-        for item in self.plan:
-            self._items_by_action[item.action].append(item)
         replace = sum(x.action == "replace" for x in self.plan)
         new = sum(x.action == "new" for x in self.plan)
         unchanged = sum(x.action == "unchanged" for x in self.plan)
@@ -350,6 +379,8 @@ class ImportPreviewDialog(QDialog):
         self.tree.setUpdatesEnabled(False)
         try:
             self.tree.clear()
+            self._selectable = []
+            self._checked = set()
             order = [("replace", "Modified"), ("new", "New"),
                      ("unchanged", "Unchanged")]
 
@@ -477,6 +508,8 @@ class ImportPreviewDialog(QDialog):
                 else rel,
             )
             if item.action != "unchanged" and selectable:
+                self._selectable.append((child, item))
+                self._checked.add(item.archive_path)
                 child.setFlags(
                     child.flags()
                     | Qt.ItemFlag.ItemIsUserCheckable
@@ -484,7 +517,7 @@ class ImportPreviewDialog(QDialog):
                 )
                 child.setCheckState(0, Qt.CheckState.Checked)
             else:
-                child.setFlags(child.flags() | Qt.ItemFlag.ItemIsSelectable)
+                child.setFlags(child.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
             self._set_tree_row_height(child, 34)
             children.append(child)
         root.addChildren(children)
@@ -512,47 +545,43 @@ class ImportPreviewDialog(QDialog):
             else:
                 unchanged_root.setExpanded(True)
 
-    def _iter_file_items(self):
-        for i in range(self.tree.topLevelItemCount()):
-            root = self.tree.topLevelItem(i)
-            if root is None:
-                continue
-            for j in range(root.childCount()):
-                child = root.child(j)
-                if child is not None:
-                    yield child
-
-    def _tree_item_changed(self, item, column):
-        if column == 0 and item.data(0, Qt.ItemDataRole.UserRole) is not None:
-            self._update_selection_summary()
+    def _tree_item_changed(self, widget, column):
+        if column != 0:
+            return
+        item = widget.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(item, ImportItem) or not widget.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+            return
+        if widget.checkState(0) == Qt.CheckState.Checked:
+            self._checked.add(item.archive_path)
+        else:
+            self._checked.discard(item.archive_path)
+        self._update_selection_summary()
 
     def _toggle_all(self, enabled: bool):
-        for widget in self._iter_file_items():
-            item = widget.data(0, Qt.ItemDataRole.UserRole)
-            if isinstance(item, ImportItem) and item.action != "unchanged":
-                widget.setCheckState(
-                    0, Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked)
+        state = Qt.CheckState.Checked if enabled else Qt.CheckState.Unchecked
+        with QSignalBlocker(self.tree):
+            self._checked.clear()
+            for widget, item in self._selectable:
+                widget.setCheckState(0, state)
+                if enabled:
+                    self._checked.add(item.archive_path)
         self._update_selection_summary()
 
     def _selected_items(self) -> list[ImportItem]:
-        selected: list[ImportItem] = []
-        for widget in self._iter_file_items():
-            item = widget.data(0, Qt.ItemDataRole.UserRole)
-            if not isinstance(item, ImportItem) or item.action == "unchanged":
-                continue
-            if widget.checkState(0) == Qt.CheckState.Checked:
-                selected.append(item)
-        return selected
+        return [item for _, item in self._selectable if item.archive_path in self._checked]
 
     def _update_selection_summary(self):
-        selected = self._selected_items()
-        self.selection_summary.setText(
-            f"{len(selected)} changed file{'s' if len(selected) != 1 else ''} selected")
-        self.apply_button.setEnabled(bool(selected))
-        self.apply_button.setText(
-            f"Apply {len(selected)} file{'s' if len(selected) != 1 else ''}")
+        count = len(self._checked)
+        suffix = "" if count == 1 else "s"
+        with QSignalBlocker(self.select_all):
+            self.select_all.setChecked(bool(count) and count == len(self._selectable))
+        self.selection_summary.setText(f"{count} changed file{suffix} selected")
+        self.apply_button.setEnabled(bool(count))
+        self.apply_button.setText(f"Apply {count} file{suffix}")
 
     def _show_selected_diff(self):
+        if self._executor is None:
+            return
         current = self.tree.currentItem()
         if current is None:
             return
@@ -566,50 +595,44 @@ class ImportPreviewDialog(QDialog):
             label = "MODIFIED" if item.action == "replace" else "NEW" if item.action == "new" else "UNCHANGED"
         self.diff_title.setText(
             f"<b>{label}</b>  ·  {rel}  ·  {item.size:,} bytes")
-        try:
-            new_data = self._zip.read(item.archive_path)
-            old_data = item.target_path.read_bytes() if item.target_path.exists(
-            ) and item.target_path.is_file() else b""
-        except OSError as exc:
-            self.diff.show_diff(f"Unable to read file for preview:\n{exc}")
+        if self._pending_diff is not None:
+            self._pending_diff.cancel()
+            self._pending_diff = None
+        if item.action == "unchanged":
+            self._diff_timer.stop()
+            self.diff.show_diff("No differences.")
             return
-        old_text = self._decode(old_data)
-        new_text = self._decode(new_data)
-        if old_text is None or new_text is None:
-            same = old_data == new_data
-            self.diff.show_diff("Binary file. Content is " +
-                                ("unchanged." if same else "different."))
-            return
-        diff = difflib.unified_diff(
-            old_text.splitlines(),
-            new_text.splitlines(),
-            fromfile=f"a/{rel}",
-            tofile=f"b/{rel}",
-            lineterm="",
-        )
-        text = "\n".join(diff)
-        self.diff.show_diff(text or "No textual differences.")
+        self.diff.show_diff("Preparing diff…")
+        self._pending_diff = self._executor.submit(self._reader.render, item, rel)
+        self._diff_timer.start()
 
-    @staticmethod
-    def _decode(data: bytes):
-        if b"\x00" in data[:8192]:
-            return None
+    def _display_ready_diff(self):
+        future = self._pending_diff
+        if future is None or not future.done():
+            return
+        self._diff_timer.stop()
+        self._pending_diff = None
         try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            try:
-                return data.decode()
-            except UnicodeDecodeError:
-                return None
+            text = future.result()
+        except Exception as exc:
+            text = f"Unable to read file for preview:\n{exc}"
+        self.diff.show_diff(text)
+
+    def _close_preview(self):
+        self._diff_timer.stop()
+        self.diff.show_diff("")
+        if self._pending_diff is not None:
+            self._pending_diff.cancel()
+            self._pending_diff = None
+        if self._executor is not None:
+            # Close behind any active ZIP read without stalling the UI.
+            self._executor.submit(self._reader.close)
+            self._executor.shutdown(wait=False)
+            self._executor = None
 
     def _accept(self):
         chosen = self._selected_items()
         if not chosen:
             return
         self.selected = chosen
-        self._zip.close()
         self.accept()
-
-    def reject(self):
-        self._zip.close()
-        super().reject()

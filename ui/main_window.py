@@ -251,7 +251,7 @@ class HistoryItemDelegate(QStyledItemDelegate):
 
 
 class ZipWorker(QObject):
-    analyzed = Signal(object, object)
+    analyzed = Signal(object, object, object, object)
     failed = Signal(str)
     finished = Signal()
 
@@ -263,7 +263,14 @@ class ZipWorker(QObject):
     def run(self):
         try:
             analysis = analyze_for_import(self.path, self.project)
-            self.analyzed.emit(self.path, analysis)
+            candidates = analysis.filtered_candidates or analysis.included_candidates
+            # Resolving destinations and hashing uncached files can block on disk.
+            plan = make_plan(
+                analysis.included_entries, candidates[0].prefix, self.project,
+                existing_files=analysis.existing_files,
+                archive_hashes=analysis.archive_hashes,
+            ) if candidates else []
+            self.analyzed.emit(self.path, self.project, analysis, plan)
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
@@ -1435,15 +1442,16 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not analyze ZIP", message)
             self._set_status("Analysis failed", error=True)
 
-    def _analysis_ready(self, path, analysis: ImportAnalysis):
-        project = self.project
+    def _analysis_ready(self, path, project, analysis: ImportAnalysis, included_plan):
+        if project != self.project:
+            self._pending_zip = None
+            self._set_status("Project changed during analysis. Select the ZIP again.")
+            return
         if project is None or not project.exists() or not project.is_dir():
             QMessageBox.warning(self, "No project",
                                 "Select a project folder first.")
             return
-        entries = analysis.filtered_entries
         candidates = analysis.filtered_candidates
-        included_entries = analysis.included_entries
         included_candidates = analysis.included_candidates
         detection_candidates = candidates or included_candidates
         if not detection_candidates:
@@ -1518,34 +1526,12 @@ class MainWindow(QMainWindow):
                                     "More than one ZIP root fits the project equally well. The import was not applied.")
                 self._set_status("Waiting for another archive")
             return
-        try:
-            plan = make_plan(
-                entries,
-                best.prefix,
-                project,
-                existing_files=analysis.existing_files,
-                archive_hashes=analysis.archive_hashes,
-            )
-            included_plan = make_plan(
-                included_entries,
-                best.prefix,
-                project,
-                existing_files=analysis.existing_files,
-                archive_hashes=analysis.archive_hashes,
-            )
-            filtered_archive_paths = {item.archive_path for item in plan}
-            gitignored_plan = [
-                item for item in included_plan
-                if item.archive_path not in filtered_archive_paths
-            ]
-        except Exception as exc:
-            if self._analysis_source == "download":
-                self._set_status(
-                    "Downloaded ZIP could not be safely prepared", error=True)
+        plan, gitignored_plan = [], []
+        for item in included_plan:
+            if item.archive_path in analysis.ignored_archive_paths:
+                gitignored_plan.append(item)
             else:
-                QMessageBox.critical(self, "Unsafe import", str(exc))
-                self._set_status("Import could not be prepared", error=True)
-            return
+                plan.append(item)
         if not included_plan:
             if self._analysis_source == "download":
                 self._set_status("Downloaded ZIP contains nothing to import")
@@ -1562,6 +1548,7 @@ class MainWindow(QMainWindow):
             accepted = dialog.exec() == QDialog.DialogCode.Accepted
         finally:
             self._review_dialog_active = False
+            dialog.deleteLater()
         if not accepted:
             self._set_status(
                 "Download analysis cancelled" if self._analysis_source == "download" else "Import cancelled")

@@ -5,6 +5,7 @@ from enum import Enum
 from pathlib import Path, PurePosixPath
 import os
 import re
+import stat
 import subprocess
 import unicodedata
 import zipfile
@@ -180,14 +181,19 @@ def read_zip(
         return result
 
 
-def candidate_prefixes(entries: list[ZipEntry]) -> list[str]:
-    files = [e.archive_path for e in entries if not e.is_dir]
-    prefixes = {""}
-    for file_path in files:
-        parts = file_path.split("/")
-        for i in range(1, len(parts)):
-            prefixes.add("/".join(parts[:i]) + "/")
-    return sorted(prefixes, key=lambda x: (x.count("/"), len(x)))
+def _entries_by_prefix(entries: list[ZipEntry]) -> dict[str, list[ZipEntry]]:
+    """Index each file once per ancestor instead of rescanning every sibling."""
+    groups: dict[str, list[ZipEntry]] = {"": []}
+    for entry in entries:
+        if entry.is_dir:
+            continue
+        groups[""].append(entry)
+        path = entry.archive_path
+        end = path.find("/")
+        while end != -1:
+            groups.setdefault(path[:end + 1], []).append(entry)
+            end = path.find("/", end + 1)
+    return groups
 
 
 def relative_after_prefix(path: str, prefix: str) -> str | None:
@@ -373,16 +379,13 @@ def _build_candidates(
                             int, list[tuple[str, str]], int]] = []
     max_considered = 0
 
-    for prefix in candidate_prefixes(entries):
+    groups = _entries_by_prefix(entries)
+    for prefix in sorted(groups, key=lambda x: (x.count("/"), len(x))):
         mapped = new = conflicts = considered = 0
         paths: list[tuple[str, str]] = []
         seen_targets: set[str] = set()
-        for entry in entries:
-            if entry.is_dir:
-                continue
-            rel = relative_after_prefix(entry.archive_path, prefix)
-            if not rel:
-                continue
+        for entry in groups[prefix]:
+            rel = entry.archive_path[len(prefix):]
             validate_relative_path(rel)
             key = rel.casefold()
             if key in seen_targets:
@@ -397,14 +400,19 @@ def _build_candidates(
                 mapped += 1
                 continue
 
-            target = project_root / Path(*PurePosixPath(rel).parts)
-            if target.is_symlink() or (target.exists() and not target.is_file()):
-                conflicts += 1
-            elif target.is_file():
-                mapped += 1
-                existing[key] = (target, None)
-            else:
+            target = project_root / rel
+            try:
+                mode = target.lstat().st_mode
+            except FileNotFoundError:
                 new += 1
+            except NotADirectoryError:
+                conflicts += 1
+            else:
+                if stat.S_ISREG(mode):
+                    mapped += 1
+                    existing[key] = (target, None)
+                else:
+                    conflicts += 1
 
         if not paths or conflicts:
             continue
@@ -504,8 +512,9 @@ def analyze_for_import(
     filtered_candidates = _build_candidates(
         filtered_entries, project_root, archive_hashes, existing
     )
-    included_candidates = _build_candidates(
-        all_entries, project_root, archive_hashes, existing
+    included_candidates = (
+        _build_candidates(all_entries, project_root, archive_hashes, existing)
+        if ignored else filtered_candidates.copy()
     )
     return ImportAnalysis(
         filtered_entries=filtered_entries,

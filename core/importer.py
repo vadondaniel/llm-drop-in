@@ -133,24 +133,23 @@ def unblock_file(path: Path) -> None:
         pass
 
 
-def _validate_current_state(effective_plan: list[ImportItem]) -> None:
-    for item in effective_plan:
-        target = item.target_path
-        if item.old_hash is None:
-            if target.exists():
-                raise RuntimeError(
-                    f"The destination appeared after analysis: {target}. Re-analyze the ZIP before importing."
-                )
-        else:
-            if not target.exists() or target.is_symlink() or not target.is_file():
-                raise RuntimeError(
-                    f"The destination changed after analysis: {target}. Re-analyze the ZIP before importing."
-                )
-            current_hash = hash_file(target)
-            if current_hash != item.old_hash:
-                raise RuntimeError(
-                    f"The destination was modified after analysis: {target}. Re-analyze the ZIP before importing."
-                )
+def _validate_current_state(item: ImportItem) -> None:
+    target = item.target_path
+    if item.old_hash is None:
+        if target.exists() or target.is_symlink():
+            raise RuntimeError(
+                f"The destination appeared after analysis: {target}. Re-analyze the ZIP before importing."
+            )
+    else:
+        if not target.exists() or target.is_symlink() or not target.is_file():
+            raise RuntimeError(
+                f"The destination changed after analysis: {target}. Re-analyze the ZIP before importing."
+            )
+        current_hash = hash_file(target)
+        if current_hash != item.old_hash:
+            raise RuntimeError(
+                f"The destination was modified after analysis: {target}. Re-analyze the ZIP before importing."
+            )
 
 
 def _transaction_dir(transaction_id: str) -> Path:
@@ -234,6 +233,8 @@ def _recover_interrupted_transaction(transaction_dir: Path, manifest: dict) -> b
         if not (item.get("commit_started") or item.get("committed")):
             continue
         try:
+            if item.get("staged") and Path(item["staged"]).exists():
+                continue
             _restore_file(item)
         except (OSError, RuntimeError, KeyError, TypeError, ValueError):
             # Other files can still be rolled back independently.
@@ -313,7 +314,8 @@ def apply_import(
                     shutil.rmtree(transaction_dir, ignore_errors=True)
         return 0, None
 
-    _validate_current_state(effective_plan)
+    for item in effective_plan:
+        _validate_current_state(item)
     TRANSACTION_DIR.mkdir(parents=True, exist_ok=True)
     transaction_id = uuid.uuid4().hex
     transaction_dir = _transaction_dir(transaction_id)
@@ -338,58 +340,55 @@ def apply_import(
         write_json_atomic(manifest_path, manifest)
 
     try:
+        for index, item in enumerate(effective_plan):
+            target = item.target_path
+            staged = target.with_name(
+                f".{target.name}.llm-dropin-{transaction_id}-{index:08d}.tmp"
+            )
+            manifest["files"].append({
+                "target": str(target),
+                "backup": None,
+                "staged": str(staged),
+                "old_hash": item.old_hash,
+                "new_hash": item.new_hash,
+                "commit_started": False,
+                "committed": False,
+                "undone": False,
+            })
+        # Record all temporary paths before extracting anything.
+        save_manifest()
+        records = manifest["files"]
         with zipfile.ZipFile(zip_path) as zf:
-            for index, item in enumerate(effective_plan):
+            for index, (item, record) in enumerate(zip(effective_plan, records)):
                 target = item.target_path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                staged = target.parent / (
-                    f".{target.name}.llm-dropin-{transaction_id}-{index:08d}.tmp"
-                )
-                manifest["files"].append({
-                    "target": str(target),
-                    "backup": None,
-                    "staged": str(staged),
-                    "old_hash": item.old_hash,
-                    "new_hash": item.new_hash,
-                    "commit_started": False,
-                    "committed": False,
-                    "undone": False,
-                })
-                with zf.open(item.archive_path, "r") as src, staged.open("wb") as dst:
+                staged = Path(record["staged"])
+                with zf.open(item.archive_path, "r") as src, staged.open("xb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
                 staged_hash = hash_file(staged)
                 if item.new_hash and staged_hash != item.new_hash:
                     raise ValueError(f"Verification failed for {item.archive_path}")
-                manifest["files"][-1]["new_hash"] = staged_hash
-        save_manifest()
+                record["new_hash"] = staged_hash
+                if item.old_hash is not None:
+                    backup = transaction_dir / f"backup-{index:08d}{target.suffix}.bak"
+                    shutil.copy2(target, backup)
+                    if hash_file(backup) != item.old_hash:
+                        raise RuntimeError(f"Destination changed during backup: {target}")
+                    record["backup"] = str(backup)
 
-        _validate_current_state(effective_plan)
-
-        for index, item in enumerate(effective_plan):
-            target = item.target_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            backup: Path | None = None
-            if target.exists():
-                if not target.is_file() or target.is_symlink():
-                    raise ValueError(
-                        f"Refusing to replace non-regular file: {target}")
-                backup = transaction_dir / \
-                    f"backup-{index:08d}{target.suffix}.bak"
-                shutil.copy2(target, backup)
-            record = manifest["files"][index]
-            staged = Path(record["staged"])
-            record["backup"] = str(backup) if backup else None
+        # One durable intent covers the batch. Atomic replacement consumes
+        # the staged path, so recovery can identify untouched destinations.
+        manifest["status"] = "committing"
+        for record in records:
             record["commit_started"] = True
-            manifest["status"] = "committing"
-            # Persist the intent before the replace. On a process crash between
-            # intent and replace, startup can distinguish an untouched target
-            # from a target that was already replaced.
-            save_manifest()
-            os.replace(staged, target)
-            unblock_file(target)
+        save_manifest()
+        for item, record in zip(effective_plan, records):
+            _validate_current_state(item)
+            target = item.target_path
+            os.replace(Path(record["staged"]), target)
             record["staged"] = None
             record["committed"] = True
-            save_manifest()
+            unblock_file(target)
 
         manifest["status"] = "committed"
         save_manifest()
@@ -426,13 +425,19 @@ def undo_import(transaction_id: str) -> int:
     def save_manifest() -> None:
         write_json_atomic(manifest_path, manifest)
 
-    for item in reversed(files):
-        if item.get("undone"):
-            continue
-        if _restore_file(item):
-            restored += 1
-        item["undone"] = True
+    # Restoration is idempotent. After interruption _restore_file recognizes
+    # already restored content, including a removed newly added file.
+    save_manifest()
+    try:
+        for item in reversed(files):
+            if item.get("undone"):
+                continue
+            if _restore_file(item):
+                restored += 1
+            item["undone"] = True
+    except Exception:
         save_manifest()
+        raise
 
     manifest["status"] = "undone"
     save_manifest()

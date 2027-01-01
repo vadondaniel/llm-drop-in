@@ -452,6 +452,82 @@ class ImporterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 analyze(zip_path, root)
 
+    def _batch(self, root):
+        archive = root / "batch.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            for index in range(12):
+                name = f"file-{index}.txt"
+                if index % 2 == 0:
+                    (root / name).write_bytes(b"old")
+                zf.writestr(name, b"new")
+        analysis = analyze_for_import(archive, root)
+        return archive, make_plan(
+            analysis.included_entries, "", root,
+            existing_files=analysis.existing_files, archive_hashes=analysis.archive_hashes,
+        )
+
+    def test_batch_uses_constant_manifest_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive, plan = self._batch(Path(tmp))
+            with mock.patch.object(
+                importer_module, "write_json_atomic", wraps=importer_module.write_json_atomic
+            ) as write:
+                count, tx = apply_import(archive, plan)
+                self.assertEqual(count, 12)
+                self.assertEqual(write.call_count, 3)
+                write.reset_mock()
+                self.assertEqual(undo_import(tx), 12)
+                self.assertEqual(write.call_count, 2)
+
+    def test_batch_crash_recovers_only_consumed_staged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive, plan = self._batch(root)
+            replace = importer_module.os.replace
+
+            def interrupt(src, dst):
+                replace(src, dst)
+                if dst == plan[3].target_path:
+                    raise SystemExit
+
+            with mock.patch("os.replace", interrupt), self.assertRaises(SystemExit):
+                apply_import(archive, plan, project_root=root)
+            # Even an identical new file is user-owned if its stage wasn't moved.
+            plan[5].target_path.write_bytes(b"new")
+            active = import_history_module.reconcile_import_history()
+            self.assertFalse(active)
+            self.assertEqual(cleanup_orphaned_transactions(active), 1)
+            for index, item in enumerate(plan):
+                if index == 5:
+                    self.assertEqual(item.target_path.read_bytes(), b"new")
+                elif index % 2:
+                    self.assertFalse(item.target_path.exists())
+                else:
+                    self.assertEqual(item.target_path.read_bytes(), b"old")
+            self.assertFalse(list(root.glob("*.tmp")))
+
+    def test_undo_resumes_without_per_file_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive, plan = self._batch(root)
+            _, tx = apply_import(archive, plan, project_root=root)
+            restore = importer_module._restore_file
+
+            def interrupt(record):
+                restore(record)
+                if record["target"] == str(plan[8].target_path):
+                    raise SystemExit
+                return True
+
+            with mock.patch.object(importer_module, "_restore_file", interrupt), self.assertRaises(SystemExit):
+                undo_import(tx)
+            active = import_history_module.reconcile_import_history()
+            self.assertIn(tx, active)
+            self.assertEqual(cleanup_orphaned_transactions(active), 0)
+            self.assertEqual(undo_import(tx), 8)
+            self.assertEqual(len(list(root.glob("*.txt"))), 6)
+            self.assertTrue(all(path.read_bytes() == b"old" for path in root.glob("*.txt")))
+
     def test_failed_commit_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "project"
