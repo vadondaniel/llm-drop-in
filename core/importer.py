@@ -17,6 +17,7 @@ from .import_history import (
     mark_undone,
     has_history_entry,
 )
+from .placeholders import ExportOnly, import_digest
 from .settings import TRANSACTION_DIR
 from .zip_analyzer import ZipEntry, relative_after_prefix, validate_relative_path
 
@@ -365,7 +366,10 @@ def apply_import(
                 staged = Path(record["staged"])
                 with zf.open(item.archive_path, "r") as src, staged.open("xb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
-                staged_hash = hash_file(staged)
+                with staged.open("rb") as stream:
+                    staged_hash = import_digest(stream)
+                if isinstance(staged_hash, ExportOnly):
+                    raise ValueError(f"Refusing to import {staged_hash.value}: {item.archive_path}")
                 if item.new_hash and staged_hash != item.new_hash:
                     raise ValueError(f"Verification failed for {item.archive_path}")
                 record["new_hash"] = staged_hash

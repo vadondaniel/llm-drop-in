@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QLabel,
     QListWidget,
+    QMenu,
     QSizePolicy,
     QToolTip,
     QVBoxLayout,
@@ -171,6 +172,15 @@ class StyledToolTipController(QObject):
         return str(value).strip() if value is not None else ""
 
     def _resolve_target(self, global_pos) -> tuple[QWidget | None, str]:
+        popup = self.app.activePopupWidget()
+        if popup is not None and popup is not self._tooltip:
+            if isinstance(popup, QMenu) and popup.toolTipsVisible():
+                action = popup.actionAt(popup.mapFromGlobal(global_pos))
+                # Qt falls back to the menu label for actions without help text.
+                if action and action.toolTip() and action.toolTip() != action.text():
+                    return popup, action.toolTip()
+            return None, ""
+
         widget = QApplication.widgetAt(global_pos)
         if widget is None or widget is self._tooltip:
             return None, ""
@@ -216,16 +226,6 @@ class StyledToolTipController(QObject):
 
     def _poll_hover(self) -> None:
         if self.app.applicationState() != Qt.ApplicationState.ApplicationActive:
-            self._hide()
-            return
-
-        # Native popup widgets such as QMenu own the interaction while they
-        # are open. Do not leave a tooltip from the widget that opened the
-        # popup hanging underneath the popup, and do not try to show new
-        # tooltips for popup contents unless they explicitly participate in
-        # the app tooltip system later.
-        popup = self.app.activePopupWidget()
-        if popup is not None and popup is not self._tooltip:
             self._hide()
             return
 

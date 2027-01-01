@@ -4,8 +4,12 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import zipfile
+
+from .placeholders import ImageExport, NOTE_MARKER
 
 PACKAGE_WORKTREE = "worktree"
 PACKAGE_WORKTREE_IGNORED = "worktree-with-ignored"
@@ -23,6 +27,9 @@ class PackageResult:
     files: int
     size_bytes: int
     missing: tuple[str, ...] = ()
+    placeholders: int | None = None
+    original_image_bytes: int = 0
+    retained_images: int = 0
 
 
 class PackageError(RuntimeError):
@@ -123,9 +130,41 @@ def _scope_name(scope: str) -> str:
     }[scope]
 
 
-def _output_path(root: Path, scope: str) -> Path:
+def _output_path(root: Path, scope: str, placeholders: bool = False) -> Path:
     base = root.name or "project"
-    return root.parent / f"{base}{_scope_name(scope)}.zip"
+    suffix = "-placeholders" if placeholders else ""
+    return root.parent / f"{base}{_scope_name(scope)}{suffix}.zip"
+
+
+def generated_packages(root: Path):
+    for scope in (PACKAGE_WORKTREE, PACKAGE_WORKTREE_IGNORED, PACKAGE_STAGED, PACKAGE_HEAD):
+        for placeholders in (False, True):
+            yield _output_path(root, scope, placeholders), scope
+
+
+def _write_summary(archive: zipfile.ZipFile, images: ImageExport | None) -> None:
+    if images is not None:
+        if images.count:
+            roots = {name.split("/", 1)[0].casefold() for name in archive.namelist()}
+            name = "IMAGE-PLACEHOLDERS.md"
+            index = 2
+            while name.casefold() in roots:
+                name = f"IMAGE-PLACEHOLDERS-{index}.md"
+                index += 1
+            info = zipfile.ZipInfo(name)
+            info.comment = NOTE_MARKER.encode()
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, images.note())
+        archive.comment = (
+            f"LLM-Drop-In placeholders {images.count} {images.original_bytes} {images.retained}"
+        ).encode("ascii")
+
+
+def _read_summary(comment: bytes) -> tuple[int | None, int, int]:
+    match = re.fullmatch(rb"LLM-Drop-In placeholders (\d{1,8}) (\d{1,20}) (\d{1,8})", comment)
+    if not match:
+        return None, 0, 0
+    return tuple(map(int, match.groups()))
 
 
 def _cleanup_obsolete_generated_packages(root: Path, scope: str, current: Path) -> None:
@@ -169,34 +208,31 @@ def discover_latest_package(project_root: Path) -> PackageResult | None:
         return None
 
     candidates = []
-    for scope in (
-        PACKAGE_WORKTREE,
-        PACKAGE_WORKTREE_IGNORED,
-        PACKAGE_STAGED,
-        PACKAGE_HEAD,
-    ):
-        path = _output_path(root, scope)
+    for path, scope in generated_packages(root):
         if not path.is_file():
             continue
         try:
             stat = path.stat()
             with zipfile.ZipFile(path) as archive:
-                files = sum(1 for item in archive.infolist()
-                            if not item.is_dir())
+                summary = _read_summary(archive.comment)
+                files = sum(
+                    1 for item in archive.infolist()
+                    if not item.is_dir() and item.comment != NOTE_MARKER.encode()
+                )
         except (OSError, zipfile.BadZipFile):
             continue
-        candidates.append((stat.st_mtime_ns, path, scope, files, stat.st_size))
+        candidates.append((stat.st_mtime_ns, path, scope, files, stat.st_size, summary))
 
     if not candidates:
         return None
-    _, path, scope, files, size_bytes = max(
+    _, path, scope, files, size_bytes, summary = max(
         candidates, key=lambda item: item[0])
     return PackageResult(
         path=path,
         scope=scope,
         files=files,
         size_bytes=size_bytes,
-        missing=(),
+        placeholders=summary[0], original_image_bytes=summary[1], retained_images=summary[2],
     )
 
 
@@ -216,7 +252,16 @@ def _tree_entries(root: Path, treeish: str) -> list[tuple[str, str, str, str]]:
     return entries
 
 
-def _archive_git_tree(root: Path, treeish: str, output: Path) -> int:
+def _copy_blob(source, destination, size: int, path: str) -> None:
+    while size:
+        chunk = source.read(min(1024 * 1024, size))
+        if not chunk:
+            raise PackageError(f"Git ended the blob unexpectedly for {path!r}.")
+        destination.write(chunk)
+        size -= len(chunk)
+
+
+def _archive_git_tree(root: Path, treeish: str, output: Path, images: ImageExport | None) -> int:
     """Write an exact tree snapshot without applying .gitattributes export-ignore."""
     entries = [
         entry for entry in _tree_entries(root, treeish)
@@ -262,19 +307,27 @@ def _archive_git_tree(root: Path, treeish: str, output: Path) -> int:
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = (int(mode, 8) & 0o777) << 16
                 with archive.open(info, "w") as destination:
-                    remaining = size
-                    while remaining:
-                        chunk = process.stdout.read(
-                            min(1024 * 1024, remaining))
-                        if not chunk:
-                            raise PackageError(
-                                f"Git ended the blob unexpectedly for {path!r}."
-                            )
-                        destination.write(chunk)
-                        remaining -= len(chunk)
+                    if images is not None and mode != "120000" and images.supports(path):
+                        # Pillow needs a seekable stream. Read the actual Git blob,
+                        # never the possibly different working-tree image.
+                        with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as blob:
+                            _copy_blob(process.stdout, blob, size, path)
+                            blob.seek(0)
+                            blank = images.convert(path, blob, size)
+                            if blank is None:
+                                blob.seek(0)
+                                shutil.copyfileobj(blob, destination)
+                            else:
+                                destination.write(blank)
+                    else:
+                        _copy_blob(process.stdout, destination, size, path)
                 if process.stdout.read(1) != b"\n":
                     raise PackageError(
                         "Git cat-file stream lost synchronization.")
+            _write_summary(archive, images)
+    except BaseException:
+        process.kill()
+        raise
     finally:
         try:
             process.stdin.close()
@@ -286,16 +339,16 @@ def _archive_git_tree(root: Path, treeish: str, output: Path) -> int:
             process.stdout.close()
         if process.stderr is not None:
             process.stderr.close()
-        if return_code != 0:
-            message = stderr.decode("utf-8", errors="replace").strip()
-            raise PackageError(
-                message or "Git could not read the tree snapshot.")
+    if return_code != 0:
+        message = stderr.decode("utf-8", errors="replace").strip()
+        raise PackageError(
+            message or "Git could not read the tree snapshot.")
 
     return len(entries)
 
 
 def _archive_worktree(
-    root: Path, output: Path, *, include_ignored: bool = False
+    root: Path, output: Path, images: ImageExport | None, *, include_ignored: bool = False
 ) -> tuple[int, tuple[str, ...]]:
     names, missing = _worktree_files(root, include_ignored=include_ignored)
     with zipfile.ZipFile(
@@ -306,7 +359,14 @@ def _archive_worktree(
     ) as archive:
         for name in names:
             source = root / Path(*name.split("/"))
+            if images is not None and images.supports(name):
+                with source.open("rb") as stream:
+                    blank = images.convert(name, stream, source.stat().st_size)
+                if blank is not None:
+                    archive.writestr(name, blank)
+                    continue
             archive.write(source, arcname=name)
+        _write_summary(archive, images)
     return len(names), missing
 
 
@@ -315,6 +375,7 @@ def package_project(
     *,
     scope: str = PACKAGE_WORKTREE,
     output_path: Path | None = None,
+    image_placeholders: bool = False,
 ) -> PackageResult:
     root = project_root.resolve()
     if scope not in {
@@ -326,31 +387,24 @@ def package_project(
         raise ValueError(f"Unknown package scope: {scope}")
 
     _require_repo(root)
-    output = output_path.resolve() if output_path is not None else _output_path(root, scope)
+    images = ImageExport() if image_placeholders else None
+    output = output_path.resolve() if output_path is not None else _output_path(root, scope, image_placeholders)
     output.parent.mkdir(parents=True, exist_ok=True)
 
     # Build completely in a temporary directory on the same filesystem, then
     # atomically replace the canonical package. The previous ZIP therefore
     # stays usable until the new archive has been created successfully.
-    temp_dir = None
-    temp_output = None
-    try:
-        import tempfile
-
-        temp_dir = tempfile.TemporaryDirectory(
-            dir=str(output.parent),
-            prefix=f".{output.stem}-",
-        )
-        temp_output = Path(temp_dir.name) / output.name
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=f".{output.stem}-") as temp_dir:
+        temp_output = Path(temp_dir) / output.name
 
         if scope == PACKAGE_WORKTREE:
-            files, missing = _archive_worktree(root, temp_output)
+            files, missing = _archive_worktree(root, temp_output, images)
         elif scope == PACKAGE_WORKTREE_IGNORED:
             files, missing = _archive_worktree(
-                root, temp_output, include_ignored=True
+                root, temp_output, images, include_ignored=True
             )
         elif scope == PACKAGE_HEAD:
-            files = _archive_git_tree(root, "HEAD", temp_output)
+            files = _archive_git_tree(root, "HEAD", temp_output, images)
             missing = ()
         else:
             # write-tree materializes the current index as a tree object. This
@@ -359,16 +413,11 @@ def package_project(
             tree = _git(root, "write-tree").decode("ascii").strip()
             if not tree:
                 raise PackageError("Git did not produce a staged tree.")
-            files = _archive_git_tree(root, tree, temp_output)
+            files = _archive_git_tree(root, tree, temp_output, images)
             missing = ()
 
         size_bytes = temp_output.stat().st_size
         os.replace(temp_output, output)
-    except Exception:
-        raise
-    finally:
-        if temp_dir is not None:
-            temp_dir.cleanup()
 
     _cleanup_obsolete_generated_packages(root, scope, output)
 
@@ -378,4 +427,7 @@ def package_project(
         files=files,
         size_bytes=size_bytes,
         missing=missing,
+        placeholders=images.count if images else None,
+        original_image_bytes=images.original_bytes if images else 0,
+        retained_images=images.retained if images else 0,
     )

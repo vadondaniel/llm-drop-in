@@ -10,7 +10,8 @@ import subprocess
 import unicodedata
 import zipfile
 
-from .file_io import hash_file, hash_stream
+from .file_io import hash_file
+from .placeholders import ExportOnly, import_digest
 
 _WINDOWS_NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -53,6 +54,7 @@ class ImportAnalysis:
     existing_files: dict[str, tuple[Path, str | None]]
     ignored_archive_paths: set[str]
     archive_name_matches_project: bool
+    skipped_placeholders: int = 0
 
 
 class ProjectMatchLevel(str, Enum):
@@ -493,20 +495,26 @@ def analyze_for_import(
             "Project folder does not exist or is not a directory.")
 
     all_entries = read_zip(zip_path)
-    file_paths = [e.archive_path for e in all_entries if not e.is_dir]
-    ignored = _git_ignored_paths(project_root, file_paths)
-    filtered_entries = [
-        e for e in all_entries
-        if e.is_dir or e.archive_path not in ignored
-    ]
-
+    skipped = 0
     with zipfile.ZipFile(zip_path) as zf:
         archive_hashes: dict[str, str] = {}
         for entry in all_entries:
             if entry.is_dir:
                 continue
             with zf.open(entry.archive_path, "r") as src:
-                archive_hashes[entry.archive_path] = hash_stream(src)
+                digest = import_digest(src)
+                if digest is ExportOnly.IMAGE:
+                    skipped += 1
+                elif digest is not ExportOnly.NOTE:
+                    archive_hashes[entry.archive_path] = digest
+    all_entries = [e for e in all_entries if e.is_dir or e.archive_path in archive_hashes]
+
+    file_paths = [e.archive_path for e in all_entries if not e.is_dir]
+    ignored = _git_ignored_paths(project_root, file_paths)
+    filtered_entries = [
+        e for e in all_entries
+        if e.is_dir or e.archive_path not in ignored
+    ]
 
     existing: dict[str, tuple[Path, str | None]] = {}
     filtered_candidates = _build_candidates(
@@ -521,6 +529,7 @@ def analyze_for_import(
         filtered_candidates=filtered_candidates,
         included_entries=all_entries,
         included_candidates=included_candidates,
+        skipped_placeholders=skipped,
         archive_hashes=archive_hashes,
         existing_files=existing,
         ignored_archive_paths=ignored,

@@ -37,6 +37,7 @@ from core.packer import (
     PackageResult,
     package_project,
     discover_latest_package,
+    generated_packages,
 )
 from ui.import_preview import ImportPreviewDialog
 from ui.theme import apply_theme, set_style_class
@@ -299,19 +300,44 @@ class ImportWorker(QObject):
             self.finished.emit()
 
 
+class PackageMenu(QMenu):
+    """Allow changing export options and choosing a scope in one visit."""
+
+    def mouseReleaseEvent(self, event):
+        action = self.actionAt(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and action and action.isCheckable():
+            action.trigger()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        action = self.activeAction()
+        if action and action.isCheckable() and event.key() in (
+            Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+        ):
+            action.trigger()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class PackageWorker(QObject):
     succeeded = Signal(object)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, project: Path, scope: str):
+    def __init__(self, project: Path, scope: str, image_placeholders: bool):
         super().__init__()
         self.project = project
         self.scope = scope
+        self.image_placeholders = image_placeholders
 
     def run(self):
         try:
-            result = package_project(self.project, scope=self.scope)
+            result = package_project(
+                self.project, scope=self.scope, image_placeholders=self.image_placeholders
+            )
             self.succeeded.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -451,9 +477,11 @@ class DraggableArchive(QFrame):
         set_style_class(self.scope_label, "archive-metadata-strong")
         metadata_layout.addWidget(self.scope_label)
 
-        self.detail_label = QLabel(
-            f"{result.files:,} files · {format_bytes(result.size_bytes)}"
-        )
+        details = f"{result.files:,} files · {format_bytes(result.size_bytes)}"
+        if result.placeholders:
+            noun = "placeholder" if result.placeholders == 1 else "placeholders"
+            details += f" · {result.placeholders:,} {noun}"
+        self.detail_label = QLabel(details)
         self.detail_label.setObjectName("ArchiveMetadata")
         self.detail_label.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -735,13 +763,8 @@ class MainWindow(QMainWindow):
         project = self.project
         if project is None or not self._valid_project(project):
             return False
-        base = project.resolve().name or "project"
-        return path.resolve() in {
-            project.resolve().parent / f"{base}.zip",
-            project.resolve().parent / f"{base}-with-ignored.zip",
-            project.resolve().parent / f"{base}-staged.zip",
-            project.resolve().parent / f"{base}-head.zip",
-        }
+        resolved = path.resolve()
+        return any(resolved == candidate for candidate, _ in generated_packages(project.resolve()))
 
     def _enqueue_download_zip(self, path: Path) -> None:
         if path.suffix.lower() != ".zip" or not path.is_file():
@@ -834,7 +857,7 @@ class MainWindow(QMainWindow):
         self.package_menu_button.setToolTip(
             "Choose what to include in the project ZIP."
         )
-        package_menu = QMenu(self.package_menu_button)
+        package_menu = PackageMenu(self.package_menu_button)
         for scope, text in (
             (PACKAGE_WORKTREE, "Create from working tree"),
             (PACKAGE_WORKTREE_IGNORED,
@@ -848,6 +871,15 @@ class MainWindow(QMainWindow):
                 lambda _checked=False, scope=scope: self._create_package(scope)
             )
             package_menu.addAction(action)
+        package_menu.addSeparator()
+        self.placeholder_toggle = package_menu.addAction("Use image placeholders")
+        self.placeholder_toggle.setCheckable(True)
+        self.placeholder_toggle.setToolTip(
+            "Export supported images as blank files with the same names, formats and pixel dimensions. "
+            "LLM Drop-In skips marked placeholders on import."
+        )
+        package_menu.setToolTipsVisible(True)
+        self.placeholder_toggle.triggered.connect(self._set_placeholder_mode)
         self.package_menu_button.clicked.connect(
             lambda _checked=False: package_menu.popup(
                 self.package_menu_button.mapToGlobal(
@@ -1107,10 +1139,31 @@ class MainWindow(QMainWindow):
         if tokens is not None:
             self._apply_status_dot_style(tokens)
 
+    def _set_placeholder_mode(self, enabled: bool):
+        if self.project is None:
+            return
+        projects = self.settings.get("placeholder_projects", [])
+        if not isinstance(projects, list):
+            projects = []
+        key = self._path_key(self.project)
+        projects = [p for p in projects if isinstance(p, str) and p != key]
+        if enabled:
+            projects.append(key)
+        self.settings["placeholder_projects"] = projects
+        save_settings(self.settings)
+
+    def _sync_placeholder_mode(self):
+        projects = self.settings.get("placeholder_projects", [])
+        enabled = bool(self.project and isinstance(projects, list)
+                       and self._path_key(self.project) in projects)
+        self.placeholder_toggle.setEnabled(self.project is not None)
+        self.placeholder_toggle.setChecked(enabled)
+
     def _refresh(self):
         self._clear_package_artifact()
         if self.project and self.project.exists() and self.project.is_dir():
             self._refresh_recent_projects()
+            self._sync_placeholder_mode()
             self._restore_latest_package()
             if not self.progress.isVisible():
                 self._set_status("Ready")
@@ -1118,6 +1171,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self._drain_download_queue)
         else:
             self.project = None
+            self._sync_placeholder_mode()
             self._refresh_recent_projects()
             if not self.progress.isVisible():
                 self._set_status("Select a project folder to get started.")
@@ -1307,7 +1361,6 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self._clear_package_artifact()
         self._worker_kind = "package"
         self.package_button.setEnabled(False)
         self.drop.setEnabled(False)
@@ -1321,7 +1374,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"Creating ZIP from {scope_text}…", active=True)
 
         self.worker_thread = QThread(self)
-        self.worker = PackageWorker(project, scope)
+        self.worker = PackageWorker(project, scope, self.placeholder_toggle.isChecked())
         self.worker.moveToThread(self.worker_thread)
         self.worker.succeeded.connect(self._package_succeeded)
         self.worker.failed.connect(self._package_failed)
@@ -1341,7 +1394,13 @@ class MainWindow(QMainWindow):
         apply_theme(self._package_artifact)
         self.package_artifact_host.show()
 
-        if result.missing:
+        if result.retained_images:
+            noun = "image" if result.retained_images == 1 else "images"
+            warning = f"Included {result.retained_images:,} {noun} unchanged because conversion was unavailable"
+            if result.missing:
+                warning += f" · {len(result.missing):,} missing"
+            self._set_status(warning, error=True)
+        elif result.missing:
             self._set_status(
                 self._format_package_status(result)
                 + f" · {len(result.missing):,} missing on disk",
@@ -1454,6 +1513,13 @@ class MainWindow(QMainWindow):
         candidates = analysis.filtered_candidates
         included_candidates = analysis.included_candidates
         detection_candidates = candidates or included_candidates
+        if not detection_candidates and analysis.skipped_placeholders and not analysis.archive_hashes:
+            self._pending_zip = None
+            noun = "placeholder" if analysis.skipped_placeholders == 1 else "placeholders"
+            self._set_status(
+                f"Nothing to import · {analysis.skipped_placeholders:,} image {noun} skipped"
+            )
+            return
         if not detection_candidates:
             if self._analysis_source == "download":
                 self._set_status(
@@ -1542,7 +1608,7 @@ class MainWindow(QMainWindow):
             return
         dialog = ImportPreviewDialog(
             project, project.name, best.prefix, plan, included_plan,
-            gitignored_plan, path, self)
+            gitignored_plan, path, self, skipped_placeholders=analysis.skipped_placeholders)
         self._review_dialog_active = True
         try:
             accepted = dialog.exec() == QDialog.DialogCode.Accepted

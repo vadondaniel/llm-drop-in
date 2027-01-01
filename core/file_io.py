@@ -10,8 +10,8 @@ import tempfile
 from typing import BinaryIO
 
 
-def hash_stream(stream: BinaryIO) -> str:
-    digest = hashlib.sha256()
+def hash_stream(stream: BinaryIO, *, initial: bytes = b"") -> str:
+    digest = hashlib.sha256(initial)
     while chunk := stream.read(1024 * 1024):
         digest.update(chunk)
     return digest.hexdigest()

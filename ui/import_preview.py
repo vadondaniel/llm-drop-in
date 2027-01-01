@@ -113,6 +113,7 @@ class ImportPreviewDialog(QDialog):
         gitignored_plan: list[ImportItem],
         zip_path,
         parent=None,
+        *, skipped_placeholders: int = 0,
     ):
         super().__init__(parent)
         self.setWindowTitle("Review import")
@@ -164,6 +165,11 @@ class ImportPreviewDialog(QDialog):
         prefix_text = prefix[:-1] if prefix.endswith("/") else prefix
         detected = QLabel()
         detected.setText(f"<b>ZIP root:</b> {prefix_text or '(archive root)'}")
+        if skipped_placeholders:
+            noun = "placeholder" if skipped_placeholders == 1 else "placeholders"
+            detected.setText(
+                f"{detected.text()}  ·  {skipped_placeholders:,} image {noun} skipped"
+            )
         detected.setObjectName("DetectedRoot")
         set_style_class(detected, "inline-status")
         info_layout.addWidget(detected)
