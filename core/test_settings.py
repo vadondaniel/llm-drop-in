@@ -44,3 +44,14 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(
                 settings["download_folder"], str(Path.home() / "Downloads")
             )
+
+    def test_failed_save_preserves_previous_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            with mock.patch.object(settings_module, "SETTINGS_FILE", path):
+                settings_module.save_settings({"project": "original"})
+                with mock.patch("os.replace", side_effect=OSError("locked")):
+                    with self.assertRaises(OSError):
+                        settings_module.save_settings({"project": "replacement"})
+                self.assertEqual(settings_module.load_settings()["project"], "original")
+                self.assertEqual(list(path.parent.iterdir()), [path])

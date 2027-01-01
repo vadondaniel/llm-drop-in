@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-
 import shutil
 import subprocess
 import tempfile
@@ -15,7 +14,8 @@ import core.importer as importer_module
 from core.importer import (
     apply_import, cleanup_orphaned_transactions, enrich_plan_hashes, make_plan, undo_import,
 )
-from core.settings import TRANSACTION_DIR, remember_project
+from core.settings import remember_project
+from core.file_io import hash_file
 from core.zip_analyzer import (
     ProjectMatchHandling, ProjectMatchLevel, analyze, analyze_for_import,
     assess_project_match, is_plausibly_for_project, project_match_handling,
@@ -383,6 +383,23 @@ class ZipIgnoreTests(unittest.TestCase):
 
 
 class ImporterTests(unittest.TestCase):
+    def setUp(self):
+        # Orphan cleanup must never touch the developer's real undo history.
+        store = tempfile.TemporaryDirectory()
+        self.addCleanup(store.cleanup)
+        app_dir = Path(store.name)
+        self.transactions = app_dir / "transactions"
+        for patcher in (
+            mock.patch.object(importer_module, "TRANSACTION_DIR", self.transactions),
+            mock.patch.multiple(
+                import_history_module, APP_DIR=app_dir,
+                HISTORY_FILE=app_dir / "history.json", TRANSACTION_DIR=self.transactions,
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+
     def test_new_and_replace_and_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "project"
@@ -449,14 +466,15 @@ class ImporterTests(unittest.TestCase):
             plan = enrich_plan_hashes(zip_path, make_plan(
                 entries, candidates[0].prefix, root))
 
-            import core.importer as importer
-            original_replace = importer.os.replace
+            original_replace = importer_module.os.replace
             target_two = (root / "two.txt").resolve()
             calls = {"targets": 0}
 
             def failing_replace(src, dst):
                 dst_path = Path(dst).resolve()
-                # The first two os.replace calls commit the staged files. Fail on the second target commit.
+                # Simulate a project on a different drive from AppData.
+                if dst_path.parent == root and Path(src).parent != root:
+                    raise OSError("cross-device rename")
                 if dst_path == target_two and calls["targets"] == 1:
                     calls["targets"] += 1
                     raise OSError("simulated commit failure")
@@ -464,7 +482,7 @@ class ImporterTests(unittest.TestCase):
                     calls["targets"] += 1
                 return original_replace(src, dst)
 
-            with mock.patch.object(importer.os, "replace", side_effect=failing_replace):
+            with mock.patch.object(importer_module.os, "replace", side_effect=failing_replace):
                 with self.assertRaises(OSError):
                     apply_import(zip_path, plan)
 
@@ -472,6 +490,69 @@ class ImporterTests(unittest.TestCase):
                 (root / "one.txt").read_text(encoding="utf-8"), "old-one")
             self.assertEqual(
                 (root / "two.txt").read_text(encoding="utf-8"), "old-two")
+
+    def test_undo_preserves_target_when_backup_is_missing_or_damaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "existing.txt"
+            target.write_bytes(b"old")
+            archive = root / "update.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr(target.name, b"new")
+            entries, candidates = analyze(archive, root)
+            plan = make_plan(entries, candidates[0].prefix, root)
+            _, tx = apply_import(archive, enrich_plan_hashes(archive, plan))
+            backup = next((self.transactions / tx).glob("*.bak"))
+            backup.write_bytes(b"damaged")
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                undo_import(tx)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertFalse(list(root.glob("*.tmp")))
+            backup.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing backup"):
+                undo_import(tx)
+            self.assertEqual(target.read_bytes(), b"new")
+            backup.write_bytes(b"old")
+            self.assertEqual(undo_import(tx), 1)
+            self.assertEqual(target.read_bytes(), b"old")
+
+    def test_failed_rollback_retains_backup_for_manual_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "existing.txt"
+            target.write_bytes(b"old")
+            archive = root / "update.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr(target.name, b"new")
+            entries, candidates = analyze(archive, root)
+            plan = make_plan(entries, candidates[0].prefix, root)
+
+            def interrupt_after_replace(path):
+                path.write_bytes(b"external edit")
+                raise OSError("interrupted")
+
+            with mock.patch.object(importer_module, "unblock_file", interrupt_after_replace):
+                with self.assertRaisesRegex(RuntimeError, "rollback incomplete"):
+                    apply_import(archive, enrich_plan_hashes(archive, plan), project_root=root)
+            active = import_history_module.reconcile_import_history()
+            self.assertFalse(active)
+            self.assertEqual(cleanup_orphaned_transactions(active), 0)
+            self.assertEqual(target.read_bytes(), b"external edit")
+            self.assertEqual(next(self.transactions.glob("*/*.bak")).read_bytes(), b"old")
+
+    def test_failed_staging_removes_partial_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "update.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("new.txt", b"new")
+            entries, candidates = analyze(archive, root)
+            plan = make_plan(entries, candidates[0].prefix, root)
+            with mock.patch("shutil.copyfileobj", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    apply_import(archive, plan)
+            self.assertEqual(list(root.iterdir()), [archive])
+            self.assertFalse(list(self.transactions.iterdir()))
 
     def test_external_change_after_analysis_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -550,7 +631,7 @@ class ImporterTests(unittest.TestCase):
                 (root / "existing.txt").read_text(encoding="utf-8"), "old")
             self.assertFalse((root / "new.txt").exists())
             manifest = json.loads(
-                (TRANSACTION_DIR / transaction_id /
+                (self.transactions / transaction_id /
                  "manifest.json").read_text(encoding="utf-8")
             )
             self.assertEqual(manifest["status"], "undone")
@@ -580,7 +661,7 @@ class ImporterTests(unittest.TestCase):
             # Simulate an interruption after the last file was restored.
             old.write_text("newer", encoding="utf-8")
             new.unlink()
-            manifest_path = TRANSACTION_DIR / transaction_id / "manifest.json"
+            manifest_path = self.transactions / transaction_id / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["files"][-1]["undone"] = True
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -611,8 +692,8 @@ class ImporterTests(unittest.TestCase):
                     "target": str(target),
                     "backup": str(backup),
                     "staged": None,
-                    "old_hash": importer_module._hash_file(backup),
-                    "new_hash": importer_module._hash_file(target),
+                    "old_hash": hash_file(backup),
+                    "new_hash": hash_file(target),
                     "commit_started": True,
                     "committed": True,
                     "undone": False,
@@ -644,7 +725,7 @@ class ImporterTests(unittest.TestCase):
                     "target": str(target),
                     "backup": str(backup),
                     "staged": None,
-                    "old_hash": importer_module._hash_file(target),
+                    "old_hash": hash_file(target),
                     "new_hash": "does-not-match-current",
                     "commit_started": True,
                     "committed": False,
@@ -677,7 +758,7 @@ class ImporterTests(unittest.TestCase):
                     "target": str(target),
                     "backup": str(backup),
                     "staged": None,
-                    "old_hash": importer_module._hash_file(backup),
+                    "old_hash": hash_file(backup),
                     "new_hash": "the-crashed-import",
                     "commit_started": True,
                     "committed": True,
@@ -734,8 +815,8 @@ class ImporterTests(unittest.TestCase):
                         "target": str(replaced),
                         "backup": str(backup),
                         "staged": None,
-                        "old_hash": importer_module._hash_file(backup),
-                        "new_hash": importer_module._hash_file(replaced),
+                        "old_hash": hash_file(backup),
+                        "new_hash": hash_file(replaced),
                         "commit_started": True,
                         "committed": True,
                         "undone": False,
@@ -826,14 +907,13 @@ class ImporterTests(unittest.TestCase):
                 zip_path, plan, project_root=root)
             self.assertEqual(applied, 1)
             assert transaction_id is not None
-            tx_dir = TRANSACTION_DIR / transaction_id
+            tx_dir = self.transactions / transaction_id
             self.assertTrue(tx_dir.is_dir())
             backup_files = list(root.glob("*.llm-dropin-*.bak"))
             self.assertEqual(backup_files, [])
             backup_files = list(tx_dir.glob("*.bak"))
             self.assertEqual(len(backup_files), 1)
 
-            from core.importer import cleanup_orphaned_transactions
             cleanup_orphaned_transactions(set())
             self.assertFalse(tx_dir.exists())
             self.assertFalse(backup_files[0].exists())

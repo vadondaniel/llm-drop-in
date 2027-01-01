@@ -1,28 +1,16 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
+from .file_io import read_json, write_json_atomic
 
 APP_DIR = Path.home() / "AppData" / "Local" / "LLM-Drop-In"
 SETTINGS_FILE = APP_DIR / "settings.json"
 TRANSACTION_DIR = APP_DIR / "transactions"
 
 
-def _load(path: Path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
-
-
 def load_settings() -> dict:
-    settings = _load(SETTINGS_FILE, {
-        "project": "",
-        "recent_projects": [],
-        "download_monitor_enabled": False,
-        "download_folder": str(Path.home() / "Downloads"),
-    })
+    settings = read_json(SETTINGS_FILE)
     if not isinstance(settings, dict):
         settings = {}
     recent = settings.get("recent_projects", [])
@@ -39,7 +27,8 @@ def load_settings() -> dict:
         seen.add(key)
         cleaned.append(value)
     settings["recent_projects"] = cleaned[:15]
-    settings.setdefault("project", cleaned[0] if cleaned else "")
+    if not isinstance(settings.get("project"), str):
+        settings["project"] = cleaned[0] if cleaned else ""
     if not isinstance(settings.get("download_monitor_enabled"), bool):
         settings["download_monitor_enabled"] = False
     download_folder = settings.get("download_folder")
@@ -62,5 +51,4 @@ def remember_project(settings: dict, project: Path, limit: int = 15) -> None:
 
 
 def save_settings(settings: dict) -> None:
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    write_json_atomic(SETTINGS_FILE, settings)

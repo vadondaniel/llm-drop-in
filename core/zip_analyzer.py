@@ -3,12 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePosixPath
-import hashlib
 import os
 import re
 import subprocess
 import unicodedata
 import zipfile
+
+from .file_io import hash_file, hash_stream
 
 _WINDOWS_NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -194,14 +195,6 @@ def relative_after_prefix(path: str, prefix: str) -> str | None:
         return None
     rel = path[len(prefix):] if prefix else path
     return rel or None
-
-
-def _hash_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(chunk_size):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _git_ignored_paths(project_root: Path, paths: list[str]) -> set[str]:
@@ -438,7 +431,7 @@ def _build_candidates(
                     continue
                 existing_path, old_hash = cached
                 if old_hash is None:
-                    old_hash = _hash_file(existing_path)
+                    old_hash = hash_file(existing_path)
                     existing[rel.casefold()] = (existing_path, old_hash)
                 if old_hash == archive_hashes[archive_path]:
                     unchanged += 1
@@ -505,10 +498,7 @@ def analyze_for_import(
             if entry.is_dir:
                 continue
             with zf.open(entry.archive_path, "r") as src:
-                digest = hashlib.sha256()
-                for chunk in iter(lambda: src.read(1024 * 1024), b""):
-                    digest.update(chunk)
-                archive_hashes[entry.archive_path] = digest.hexdigest()
+                archive_hashes[entry.archive_path] = hash_stream(src)
 
     existing: dict[str, tuple[Path, str | None]] = {}
     filtered_candidates = _build_candidates(

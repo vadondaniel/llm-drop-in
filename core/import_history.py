@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
-import json
-import os
 from pathlib import Path
-import tempfile
 import uuid
 import shutil
 
+from .file_io import read_json, read_manifest, write_json_atomic
 from .settings import APP_DIR, TRANSACTION_DIR
 
 HISTORY_FILE = APP_DIR / "history.json"
@@ -37,7 +35,7 @@ def _discard_transaction(transaction_id: str | None) -> None:
         return
     try:
         manifest_path = path / "manifest.json"
-        raw = _read_json(manifest_path)
+        raw = read_json(manifest_path)
         if isinstance(raw, dict):
             for item in raw.get("files", []):
                 if not isinstance(item, dict):
@@ -205,57 +203,27 @@ def _project_key(project_path: Path) -> str:
     return str(project_path.resolve()).casefold()
 
 
-def _read_json(path: Path) -> object | None:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def _valid_history_payload(payload: object) -> list:
-    if not isinstance(payload, list):
-        return []
-    return payload
+def _history_backup() -> Path:
+    return HISTORY_FILE.with_suffix(HISTORY_FILE.suffix + ".bak")
 
 
 def _load_raw_history() -> list:
-    payload = _read_json(HISTORY_FILE)
-    if isinstance(payload, list):
-        return payload
-
-    # A syntactically valid but structurally invalid primary file is still
-    # corrupt for our purposes; fall back to the last known-good backup.
-    backup = HISTORY_FILE.with_suffix(HISTORY_FILE.suffix + ".bak")
-    payload = _read_json(backup)
-    return _valid_history_payload(payload)
+    for path in (HISTORY_FILE, _history_backup()):
+        payload = read_json(path)
+        if isinstance(payload, list):
+            return payload
+    return []
 
 
 def _atomic_write(payload: list) -> None:
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix=f"{HISTORY_FILE.name}.", suffix=".tmp", dir=APP_DIR)
-    tmp_path = Path(raw_tmp)
-    backup = HISTORY_FILE.with_suffix(HISTORY_FILE.suffix + ".bak")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-
-        # Preserve the last known-good history file before replacing it. Do
-        # not overwrite an existing valid backup with a corrupt primary file;
-        # that backup is the recovery path when a previous write was cut short.
-        primary_payload = _read_json(
-            HISTORY_FILE) if HISTORY_FILE.is_file() else None
-        if primary_payload is not None:
-            try:
-                shutil.copy2(HISTORY_FILE, backup)
-            except OSError:
-                pass
-
-        os.replace(tmp_path, HISTORY_FILE)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    # Only rotate a primary that the history loader can actually read.
+    previous = read_json(HISTORY_FILE)
+    if isinstance(previous, list):
+        try:
+            write_json_atomic(_history_backup(), previous)
+        except OSError:
+            pass
+    write_json_atomic(HISTORY_FILE, payload)
 
 
 def _sort_history(entries: list[HistoryEntry]) -> list[HistoryEntry]:
@@ -306,42 +274,29 @@ def save_history(entries: list[HistoryEntry]) -> list[HistoryEntry]:
 
 def record_applied_import(entry: HistoryEntry) -> HistoryEntry:
     """Persist a completed import as the canonical history operation."""
-    return _record_import(entry)
-
-
-def record_undo_failure(history_id: str) -> HistoryEntry | None:
-    return mark_undo_unavailable(history_id, failed=True)
-
-
-def reconcile_import_history() -> set[str]:
-    return _reconcile_transactions()
-
-
-def _record_import(entry: HistoryEntry) -> HistoryEntry:
     history = load_history()
     history.append(entry)
     save_history(history)
     return entry
 
 
-def mark_undone(history_id: str) -> HistoryEntry | None:
+def _update_history_entry(history_id: str, **changes: str) -> HistoryEntry | None:
     history = load_history()
-    updated: list[HistoryEntry] = []
-    found: HistoryEntry | None = None
-    for entry in history:
+    for index, entry in enumerate(history):
         if entry.id == history_id:
-            found = HistoryEntry(**{
-                **entry.__dict__,
-                "state": STATE_UNDONE,
-                "undo_state": UNDO_UNAVAILABLE,
-            })
-            updated.append(found)
-        else:
-            updated.append(entry)
-    if found is None:
-        return None
-    save_history(updated)
-    return found
+            updated = replace(entry, **changes)
+            history[index] = updated
+            save_history(history)
+            return updated
+    return None
+
+
+def mark_undone(history_id: str) -> HistoryEntry | None:
+    return _update_history_entry(history_id, state=STATE_UNDONE, undo_state=UNDO_UNAVAILABLE)
+
+
+def record_undo_failure(history_id: str) -> HistoryEntry | None:
+    return mark_undo_unavailable(history_id, failed=True)
 
 
 def remove_history_entry(history_id: str) -> bool:
@@ -358,22 +313,9 @@ def remove_history_entry(history_id: str) -> bool:
 
 
 def mark_undo_unavailable(history_id: str, *, failed: bool = False) -> HistoryEntry | None:
-    history = load_history()
-    updated: list[HistoryEntry] = []
-    found = None
-    for entry in history:
-        if entry.id == history_id:
-            found = HistoryEntry(**{
-                **entry.__dict__,
-                "undo_state": UNDO_FAILED if failed else UNDO_UNAVAILABLE,
-            })
-            updated.append(found)
-        else:
-            updated.append(entry)
-    if found is None:
-        return None
-    save_history(updated)
-    return found
+    return _update_history_entry(
+        history_id, undo_state=UNDO_FAILED if failed else UNDO_UNAVAILABLE
+    )
 
 
 def has_history_entry(history_id: str) -> bool:
@@ -415,14 +357,6 @@ def build_history_entry(
     )
 
 
-def _read_manifest(path: Path) -> dict | None:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
 def _created_at_key(entry: HistoryEntry):
     return datetime.fromisoformat(entry.created_at).timestamp()
 
@@ -438,12 +372,12 @@ def _recoverable_transaction(manifest: dict) -> bool:
         return False
     if status == "undone":
         return all(isinstance(item, dict) and item.get("undone") is True for item in files)
-    if status == "undoing":
-        return all(isinstance(item, dict) and item.get("committed") is True for item in files)
+    if status in {"needs_manual_recovery", "rolled_back", "rolling_back"}:
+        return False
     return all(isinstance(item, dict) and item.get("committed") is True for item in files)
 
 
-def _reconcile_transactions() -> set[str]:
+def reconcile_import_history() -> set[str]:
     """Recover history state from transaction manifests after interruption."""
     history = load_history()
     by_tx = {entry.transaction_id: entry for entry in history if entry.transaction_id}
@@ -454,7 +388,7 @@ def _reconcile_transactions() -> set[str]:
         for transaction_dir in TRANSACTION_DIR.iterdir():
             if not transaction_dir.is_dir():
                 continue
-            manifest = _read_manifest(transaction_dir / "manifest.json")
+            manifest = read_manifest(transaction_dir / "manifest.json")
             if not manifest or not _recoverable_transaction(manifest):
                 continue
             tx_id = manifest.get("id") or transaction_dir.name
@@ -466,11 +400,7 @@ def _reconcile_transactions() -> set[str]:
             if entry is None or entry.transaction_id != tx_id:
                 continue
             if manifest.get("status") == "undone":
-                entry = HistoryEntry(**{
-                    **entry.__dict__,
-                    "state": STATE_UNDONE,
-                    "undo_state": UNDO_UNAVAILABLE,
-                })
+                entry = replace(entry, state=STATE_UNDONE, undo_state=UNDO_UNAVAILABLE)
             if tx_id in by_tx:
                 old_entry = by_tx[tx_id]
                 if old_entry != entry:
@@ -491,10 +421,7 @@ def _reconcile_transactions() -> set[str]:
             and entry.transaction_id
             and not (TRANSACTION_DIR / entry.transaction_id).is_dir()
         ):
-            entry = HistoryEntry(**{
-                **entry.__dict__,
-                "undo_state": UNDO_UNAVAILABLE,
-            })
+            entry = replace(entry, undo_state=UNDO_UNAVAILABLE)
             changed = True
         updated.append(entry)
 

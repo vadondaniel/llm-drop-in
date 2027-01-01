@@ -89,7 +89,7 @@ py main.py
 Run the behavioral test suite with:
 
 ```powershell
-py -m unittest discover -s core -p "test_*.py"
+py -m unittest discover
 ```
 
 ### Building the Windows application

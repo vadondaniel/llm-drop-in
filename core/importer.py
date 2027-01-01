@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePosixPath
-import hashlib
-import json
+from pathlib import Path
 import os
 import shutil
 import subprocess
@@ -11,7 +9,9 @@ import tempfile
 import uuid
 import zipfile
 
+from .file_io import hash_file, hash_stream, read_manifest, write_json_atomic
 from .import_history import (
+    UNDO_UNAVAILABLE,
     build_history_entry,
     record_applied_import,
     mark_undone,
@@ -29,18 +29,6 @@ class ImportItem:
     size: int
     old_hash: str | None = None
     new_hash: str | None = None
-
-
-def _hash_stream(stream, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.sha256()
-    while chunk := stream.read(chunk_size):
-        digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _hash_file(path: Path) -> str:
-    with path.open("rb") as fh:
-        return _hash_stream(fh)
 
 
 def make_plan(
@@ -80,10 +68,10 @@ def make_plan(
         cached = cache.get(key)
         if cached is None:
             if target.is_file() and not target.is_symlink():
-                cached = (target, _hash_file(target))
+                cached = (target, hash_file(target))
                 cache[key] = cached
         elif cached[1] is None:
-            cached = (cached[0], _hash_file(cached[0]))
+            cached = (cached[0], hash_file(cached[0]))
             cache[key] = cached
 
         existing_path = cached[0] if cached is not None else None
@@ -114,7 +102,7 @@ def enrich_plan_hashes(zip_path: Path, plan: list[ImportItem]) -> list[ImportIte
         enriched: list[ImportItem] = []
         for item in plan:
             with zf.open(item.archive_path, "r") as src:
-                new_hash = _hash_stream(src)
+                new_hash = hash_stream(src)
             action = item.action
             if item.old_hash and item.old_hash == new_hash:
                 action = "unchanged"
@@ -158,7 +146,7 @@ def _validate_current_state(effective_plan: list[ImportItem]) -> None:
                 raise RuntimeError(
                     f"The destination changed after analysis: {target}. Re-analyze the ZIP before importing."
                 )
-            current_hash = _hash_file(target)
+            current_hash = hash_file(target)
             if current_hash != item.old_hash:
                 raise RuntimeError(
                     f"The destination was modified after analysis: {target}. Re-analyze the ZIP before importing."
@@ -177,31 +165,6 @@ def _persist_history_best_effort(entry) -> None:
         pass
 
 
-def _read_transaction_manifest(transaction_dir: Path) -> dict | None:
-    manifest_path = transaction_dir / "manifest.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def _write_transaction_manifest(path: Path, manifest: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, raw_tmp = tempfile.mkstemp(
-        prefix="manifest-", suffix=".tmp", dir=path.parent)
-    tmp = Path(raw_tmp)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(manifest, fh, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def _cleanup_transaction_files(manifest: dict | None) -> None:
     if not manifest:
         return
@@ -216,103 +179,73 @@ def _cleanup_transaction_files(manifest: dict | None) -> None:
                 pass
 
 
-def _recover_interrupted_transaction(transaction_dir: Path, manifest: dict) -> bool:
-    """Recover a transaction that died before reaching a committed state.
+def _restore_file(item: dict) -> bool:
+    """Restore a single import, returning False if already restored."""
+    target = Path(item["target"])
+    old_hash = item.get("old_hash")
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise RuntimeError(f"Cannot restore a non-regular file: {target}")
+    current = hash_file(target) if target.exists() else None
+    if current == old_hash:
+        return False
+    if current is None or current != item.get("new_hash"):
+        raise RuntimeError(f"Cannot undo because the file changed after import: {target}")
+    if old_hash is None:
+        target.unlink()
+        return True
 
-    Only restore/delete a target when its current content can be identified as
-    the imported content (or as the already-restored old content). If the file
-    has changed to something else, leave the transaction intact rather than
-    overwriting user work.
-    """
+    # AppData and the project can be on different drives. Replace only
+    # from a validated copy on the target volume, keeping the backup for retry.
+    if not item.get("backup"):
+        raise RuntimeError(f"Missing backup for {target}")
+    backup = Path(item["backup"])
+    if backup.is_symlink() or not backup.is_file():
+        raise RuntimeError(f"Missing backup for {target}")
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".llm-dropin-", suffix=".tmp")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        shutil.copy2(backup, tmp)
+        if hash_file(tmp) != old_hash:
+            raise RuntimeError(f"Backup verification failed for {target}")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
+
+
+def _recover_interrupted_transaction(transaction_dir: Path, manifest: dict) -> bool:
+    """Return whether the transaction can safely be discarded."""
     status = manifest.get("status")
-    if status == "undoing":
-        # An interrupted undo is intentionally resumable. Its history entry
-        # remains active and the per-file `undone` markers allow retrying it.
+    if status in {"undoing", "needs_manual_recovery"}:
         return False
-    if status == "needs_manual_recovery":
-        return False
-    if status not in {"staging", "committing"}:
+    if status not in {"staging", "committing", "rolling_back"}:
         return True
 
     files = manifest.get("files")
     if not isinstance(files, list):
         return False
 
-    changed = False
-    for item in files:
+    complete = True
+    for item in reversed(files):
         if not isinstance(item, dict):
-            return False
+            complete = False
+            continue
         if not (item.get("commit_started") or item.get("committed")):
             continue
-
-        target = Path(item.get("target", ""))
-        if not target:
-            return False
-        current = (
-            _hash_file(target)
-            if target.exists() and target.is_file() and not target.is_symlink()
-            else None
-        )
-        old_hash = item.get("old_hash")
-        new_hash = item.get("new_hash")
-
-        if old_hash is not None and current == old_hash:
-            item["commit_started"] = False
-            item["committed"] = False
-            changed = True
+        try:
+            _restore_file(item)
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+            # Other files can still be rolled back independently.
+            complete = False
             continue
-        if old_hash is None and current is None and not target.exists():
-            item["commit_started"] = False
-            item["committed"] = False
-            changed = True
-            continue
-        if current != new_hash:
-            manifest["status"] = "needs_manual_recovery"
-            _write_transaction_manifest(
-                transaction_dir / "manifest.json", manifest)
-            return False
-
-        backup_raw = item.get("backup")
-        backup = Path(backup_raw) if isinstance(
-            backup_raw, str) and backup_raw else None
-        if old_hash is None:
-            if target.exists():
-                try:
-                    target.unlink()
-                except OSError:
-                    manifest["status"] = "needs_manual_recovery"
-                    _write_transaction_manifest(
-                        transaction_dir / "manifest.json", manifest)
-                    return False
-        elif backup is not None and backup.exists():
-            restore_tmp = target.parent / \
-                f".{target.name}.llm-dropin-recovery.tmp"
-            try:
-                shutil.copy2(backup, restore_tmp)
-                os.replace(restore_tmp, target)
-            except OSError:
-                restore_tmp.unlink(missing_ok=True)
-                manifest["status"] = "needs_manual_recovery"
-                _write_transaction_manifest(
-                    transaction_dir / "manifest.json", manifest)
-                return False
-            finally:
-                restore_tmp.unlink(missing_ok=True)
-        else:
-            manifest["status"] = "needs_manual_recovery"
-            _write_transaction_manifest(
-                transaction_dir / "manifest.json", manifest)
-            return False
-
         item["commit_started"] = False
         item["committed"] = False
-        changed = True
 
-    if changed:
-        manifest["status"] = "rolled_back"
-        _write_transaction_manifest(
-            transaction_dir / "manifest.json", manifest)
-    return True
+    if not complete:
+        manifest["status"] = "needs_manual_recovery"
+        write_json_atomic(transaction_dir / "manifest.json", manifest)
+    return complete
 
 
 def cleanup_orphaned_transactions(active_ids: set[str] | None = None) -> int:
@@ -329,7 +262,7 @@ def cleanup_orphaned_transactions(active_ids: set[str] | None = None) -> int:
     for transaction_dir in TRANSACTION_DIR.iterdir():
         if not transaction_dir.is_dir() or transaction_dir.name in active_ids:
             continue
-        manifest = _read_transaction_manifest(transaction_dir)
+        manifest = read_manifest(transaction_dir / "manifest.json")
         if manifest and not _recover_interrupted_transaction(transaction_dir, manifest):
             continue
         _cleanup_transaction_files(manifest)
@@ -359,7 +292,7 @@ def apply_import(
             entry = build_history_entry(
                 zip_path, project_root, plan, transaction_id=transaction_id
             )
-            entry = replace(entry, undo_state="UNAVAILABLE")
+            entry = replace(entry, undo_state=UNDO_UNAVAILABLE)
             manifest = {
                 "id": transaction_id,
                 "zip": str(zip_path),
@@ -369,7 +302,7 @@ def apply_import(
                 "status": "history_only",
             }
             try:
-                _write_transaction_manifest(
+                write_json_atomic(
                     transaction_dir / "manifest.json", manifest)
                 _persist_history_best_effort(entry)
             finally:
@@ -385,10 +318,6 @@ def apply_import(
     transaction_id = uuid.uuid4().hex
     transaction_dir = _transaction_dir(transaction_id)
     transaction_dir.mkdir()
-    committed: list[tuple[Path, Path | None]] = []
-    staged_files: list[Path] = []
-    backup_files: list[Path] = []
-
     history = (
         build_history_entry(zip_path, project_root, plan,
                             transaction_id=transaction_id)
@@ -406,7 +335,7 @@ def apply_import(
     manifest_path = transaction_dir / "manifest.json"
 
     def save_manifest() -> None:
-        _write_transaction_manifest(manifest_path, manifest)
+        write_json_atomic(manifest_path, manifest)
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
@@ -416,14 +345,6 @@ def apply_import(
                 staged = target.parent / (
                     f".{target.name}.llm-dropin-{transaction_id}-{index:08d}.tmp"
                 )
-                with zf.open(item.archive_path, "r") as src, staged.open("wb") as dst:
-                    while chunk := src.read(1024 * 1024):
-                        dst.write(chunk)
-                staged_files.append(staged)
-                staged_hash = _hash_file(staged)
-                if item.new_hash and staged_hash != item.new_hash:
-                    raise ValueError(
-                        f"Verification failed for {item.archive_path}")
                 manifest["files"].append({
                     "target": str(target),
                     "backup": None,
@@ -434,6 +355,12 @@ def apply_import(
                     "committed": False,
                     "undone": False,
                 })
+                with zf.open(item.archive_path, "r") as src, staged.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                staged_hash = hash_file(staged)
+                if item.new_hash and staged_hash != item.new_hash:
+                    raise ValueError(f"Verification failed for {item.archive_path}")
+                manifest["files"][-1]["new_hash"] = staged_hash
         save_manifest()
 
         _validate_current_state(effective_plan)
@@ -448,23 +375,20 @@ def apply_import(
                         f"Refusing to replace non-regular file: {target}")
                 backup = transaction_dir / \
                     f"backup-{index:08d}{target.suffix}.bak"
-                backup_files.append(backup)
                 shutil.copy2(target, backup)
-            staged = Path(manifest["files"][index]["staged"])
-            manifest["files"][index]["backup"] = str(
-                backup) if backup else None
-            manifest["files"][index]["commit_started"] = True
+            record = manifest["files"][index]
+            staged = Path(record["staged"])
+            record["backup"] = str(backup) if backup else None
+            record["commit_started"] = True
             manifest["status"] = "committing"
             # Persist the intent before the replace. On a process crash between
             # intent and replace, startup can distinguish an untouched target
             # from a target that was already replaced.
             save_manifest()
             os.replace(staged, target)
-            staged_files.remove(staged)
             unblock_file(target)
-            committed.append((target, backup))
-            manifest["files"][index]["staged"] = None
-            manifest["files"][index]["committed"] = True
+            record["staged"] = None
+            record["committed"] = True
             save_manifest()
 
         manifest["status"] = "committed"
@@ -473,14 +397,16 @@ def apply_import(
             _persist_history_best_effort(history)
         return len(effective_plan), transaction_id
     except Exception:
-        for target, backup in reversed(committed):
-            try:
-                if backup is not None and backup.exists():
-                    os.replace(backup, target)
-                elif target.exists():
-                    target.unlink()
-            except OSError:
-                pass
+        manifest["status"] = "rolling_back"
+        try:
+            save_manifest()
+        except OSError:
+            # A failed manifest write must not prevent restoring the project.
+            pass
+        if not _recover_interrupted_transaction(transaction_dir, manifest):
+            raise RuntimeError(
+                f"Import rollback incomplete. Recovery files retained in {transaction_dir}"
+            )
         _cleanup_transaction_files(manifest)
         shutil.rmtree(transaction_dir, ignore_errors=True)
         raise
@@ -488,7 +414,7 @@ def apply_import(
 
 def undo_import(transaction_id: str) -> int:
     transaction_dir = _transaction_dir(transaction_id)
-    manifest = _read_transaction_manifest(transaction_dir)
+    manifest = read_manifest(transaction_dir / "manifest.json")
     if manifest is None:
         raise ValueError("Import transaction no longer exists.")
 
@@ -498,53 +424,14 @@ def undo_import(transaction_id: str) -> int:
     manifest_path = transaction_dir / "manifest.json"
 
     def save_manifest() -> None:
-        _write_transaction_manifest(manifest_path, manifest)
+        write_json_atomic(manifest_path, manifest)
 
-    for index in range(len(files) - 1, -1, -1):
-        item = files[index]
-        target = Path(item["target"])
-        backup = Path(item["backup"]) if item.get("backup") else None
-        current = (
-            _hash_file(target)
-            if target.exists() and target.is_file() and not target.is_symlink()
-            else None
-        )
-        old_hash = item.get("old_hash")
-        new_hash = item.get("new_hash")
-
-        already_restored = bool(item.get("undone"))
-        if not already_restored:
-            if old_hash is None:
-                already_restored = current is None and not target.exists() and not target.is_symlink()
-            else:
-                already_restored = current == old_hash
-        if already_restored:
-            if not item.get("undone"):
-                item["undone"] = True
-                save_manifest()
+    for item in reversed(files):
+        if item.get("undone"):
             continue
-
-        if current != new_hash:
-            raise RuntimeError(
-                f"Cannot undo because the file changed after import: {target}"
-            )
-        if backup is not None and backup.exists():
-            restore_tmp = target.parent / (
-                f".{target.name}.llm-dropin-{transaction_id}-{index:08d}.tmp"
-            )
-            try:
-                shutil.copy2(backup, restore_tmp)
-                os.replace(restore_tmp, target)
-            finally:
-                restore_tmp.unlink(missing_ok=True)
-        elif target.exists():
-            target.unlink()
-        else:
-            raise RuntimeError(
-                f"Cannot undo because the file changed after import: {target}"
-            )
+        if _restore_file(item):
+            restored += 1
         item["undone"] = True
-        restored += 1
         save_manifest()
 
     manifest["status"] = "undone"

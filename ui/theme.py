@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtGui import QColor, QFont, QPalette
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QFrame, QLabel, QLineEdit, QListWidget, QPlainTextEdit, QProgressBar, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QLineEdit, QListWidget, QPlainTextEdit, QWidget,
+)
 
 
 @dataclass(frozen=True)

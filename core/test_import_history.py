@@ -104,6 +104,11 @@ class ImportHistoryTests(unittest.TestCase):
                     ["backup-entry"],
                 )
 
+                # A subsequent save must not rotate the invalid primary into the backup.
+                history_module.save_history([changed])
+                history_module.HISTORY_FILE.unlink()
+                self.assertEqual(history_module.load_history(), [entry])
+
     def test_history_order_is_deterministic_for_identical_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self._patch_store(tmp):
@@ -233,7 +238,7 @@ class ImportHistoryTests(unittest.TestCase):
                     **original.__dict__, "id": "updated", "created_at": "2026-09-19T12:00:02+02:00"
                 })
 
-                with mock.patch.object(history_module.os, "replace", side_effect=OSError("simulated rename failure")):
+                with mock.patch("os.replace", side_effect=OSError("simulated rename failure")):
                     with self.assertRaises(OSError):
                         history_module.save_history([updated])
 
